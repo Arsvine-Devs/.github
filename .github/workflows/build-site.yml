@@ -1,0 +1,100 @@
+name: Build Arsvine site artifact
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      archgate-mode:
+        required: false
+        type: string
+        default: strict
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      populated: ${{ steps.plan.outputs.populated }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - id: plan
+        env:
+          WEB_ENVIRONMENT: ${{ inputs.environment }}
+          ARCHGATE_MODE: ${{ inputs.archgate-mode }}
+        run: |
+          pnpm exec arsvine-site validate
+          pnpm exec arsvine-site archgate --mode "$ARCHGATE_MODE"
+          pnpm exec arsvine-site plan \
+            --environment "$WEB_ENVIRONMENT" --branch "$GITHUB_REF_NAME"
+      - name: Audit workspace lockfile
+        if: steps.plan.outputs.populated == 'true'
+        run: pnpm audit --audit-level high
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.populated == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      WEB_ENVIRONMENT: ${{ inputs.environment }}
+      WEB_PROJECT: ${{ matrix.id }}
+      WEB_PRESET: ${{ matrix.preset }}
+      WEB_DIRECTORY: ${{ matrix.directory }}
+      WEB_PACKAGE: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          run_install: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build selected service
+        run: |
+          if [ -n "$WEB_PACKAGE" ]; then
+            pnpm --filter "$WEB_PACKAGE..." --fail-if-no-match -r build
+          elif [ "$WEB_DIRECTORY" = "." ]; then
+            pnpm build
+          else
+            pnpm --dir "$WEB_DIRECTORY" build
+          fi
+      - name: Assemble release
+        run: |
+          prepared=()
+          if [ "$WEB_PRESET" = workspace-node ]; then
+            pnpm --filter "$WEB_PACKAGE" --fail-if-no-match deploy --legacy --prod "$RUNNER_TEMP/service"
+            prepared=(--prepared "$RUNNER_TEMP/service")
+          fi
+          pnpm exec arsvine-site pack \
+            --project "$WEB_PROJECT" --environment "$WEB_ENVIRONMENT" \
+            --commit "$GITHUB_SHA" --run-number "$GITHUB_RUN_NUMBER" \
+            --output "$RUNNER_TEMP/web-artifact" "${prepared[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-${{ matrix.id }}-${{ inputs.environment }}
+          path: ${{ runner.temp }}/web-artifact/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 3
